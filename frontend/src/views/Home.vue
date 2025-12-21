@@ -40,9 +40,14 @@
                 :disabled="isProcessing"
                 style="width: 100%"
               >
-                <el-option label="Gemini-3-pro-preview" value="gemini-3-pro-preview"></el-option>
-                <el-option label="GPT-5" value="gpt-5"></el-option>
+                <el-option label="gemini-3-pro-preview" value="gemini-3-pro-preview"></el-option>
+                <el-option label="gpt-5" value="gpt-5"></el-option>
+                <el-option label="deepseek-coder" value="deepseek-coder"></el-option>
               </el-select>
+            </el-form-item>
+
+            <el-form-item label="测试模式">
+              <el-switch v-model="taskForm.dry_run" active-text="开启模拟运行" inactive-text="真实 AI 运行" />
             </el-form-item>
 
             <el-form-item>
@@ -193,16 +198,17 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, nextTick, onUnmounted } from 'vue'
+import { ref, reactive, nextTick, onUnmounted, watchEffect } from 'vue'
 import { ElMessage, ElNotification } from 'element-plus'
 import { Search, MagicStick, Delete, Timer, Document, DataAnalysis, Loading } from '@element-plus/icons-vue'
 import axios from 'axios'
 import type { TaskForm, Task, Log, Artifact } from '@/types'
 
 // 响应式数据
-const taskForm = reactive<TaskForm>({
+const taskForm = reactive<TaskForm & { dry_run: boolean }>({
   task_input: '',
-  model: 'gpt-3.5-turbo'
+  model: 'gemini-3-pro-preview',
+  dry_run: false
 })
 
 const isProcessing = ref(false)
@@ -265,11 +271,13 @@ const connectWebSocket = (taskId: string) => {
   websocket.onmessage = (event) => {
     try {
       const data = JSON.parse(event.data)
+      console.log('收到WebSocket消息:', data)
 
       if (data.type === 'log') {
         addLog(data)
         updateStep(data.agent)
       } else if (data.type === 'status') {
+        console.log('更新任务状态:', data.status)
         updateTaskStatus(data)
       }
     } catch (e) {
@@ -320,11 +328,21 @@ const updateStep = (agent: string) => {
 
 // 更新任务状态
 const updateTaskStatus = async (statusData: any) => {
+  console.log('updateTaskStatus被调用, statusData:', statusData)
+  console.log('currentTask.value:', currentTask.value)
+
   if (currentTask.value) {
-    currentTask.value.status = statusData.status
-    currentTask.value.result = statusData.result
+    // 使用Object.assign确保Vue能检测到变化
+    const updatedTask = Object.assign({}, currentTask.value, {
+      status: statusData.status,
+      result: statusData.result
+    })
+
+    console.log('更新后的任务状态:', updatedTask)
+    currentTask.value = updatedTask
 
     if (statusData.status === 'completed') {
+      console.log('任务完成，停止处理中状态')
       isProcessing.value = false
       await loadArtifacts()
       ElNotification({
@@ -333,6 +351,7 @@ const updateTaskStatus = async (statusData: any) => {
         type: 'success'
       })
     } else if (statusData.status === 'failed') {
+      console.log('任务失败，停止处理中状态')
       isProcessing.value = false
       ElNotification({
         title: '任务失败',
@@ -340,6 +359,8 @@ const updateTaskStatus = async (statusData: any) => {
         type: 'error'
       })
     }
+  } else {
+    console.log('currentTask.value为空，无法更新状态')
   }
 }
 
@@ -388,6 +409,17 @@ const formatTime = (timestamp: string): string => {
     return timestamp
   }
 }
+
+// 监控任务状态变化用于调试
+watchEffect(() => {
+  if (currentTask.value) {
+    console.log('currentTask状态变化:', {
+      task_id: currentTask.value.task_id,
+      status: currentTask.value.status,
+      has_result: !!currentTask.value.result
+    })
+  }
+})
 
 // 生命周期
 onUnmounted(() => {

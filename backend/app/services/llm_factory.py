@@ -24,19 +24,21 @@ class LLMFactory:
     # 支持的模型配置
     OPENAI_MODELS = {
         "gpt-3.5-turbo": {"max_tokens": 4096, "temperature": 0.1},
-        "gpt-4": {"max_tokens": 8192, "temperature": 0.1},
+        "gpt-4.1": {"max_tokens": 8192, "temperature": 0.1},
         "gpt-4-turbo": {"max_tokens": 128000, "temperature": 0.1},
         "gpt-4o": {"max_tokens": 128000, "temperature": 0.1},
         "gpt-5.2": {"max_tokens": 128000, "temperature": 0.1},
         "gpt-5.2-chat": {"max_tokens": 128000, "temperature": 0.1},
         "gpt-5.2-reasoning": {"max_tokens": 128000, "temperature": 0.1},
+        "deepseek-coder": {"max_tokens": 128000, "temperature": 0.1},
     }
 
     GEMINI_MODELS = {
-        "gemini-pro": {"max_tokens": 32768, "temperature": 0.1},
-        "gemini-pro-vision": {"max_tokens": 16384, "temperature": 0.1},
-        "gemini-1.5-pro": {"max_tokens": 2097152, "temperature": 0.1},
-        "gemini-1.5-flash": {"max_tokens": 1048576, "temperature": 0.1},
+        "gemini-pro": {"max_tokens": 8192, "temperature": 0.1},
+        "gemini-pro-vision": {"max_tokens": 4096, "temperature": 0.1},
+        "gemini-1.5-pro": {"max_tokens": 8192, "temperature": 0.1},
+        "gemini-1.5-flash": {"max_tokens": 8192, "temperature": 0.1},
+        "gemini-3-pro-preview": {"max_tokens": 8192, "temperature": 0.1},
     }
 
     @classmethod
@@ -56,8 +58,8 @@ class LLMFactory:
             ValueError: 缺少必需的API密钥
         """
         try:
-            # OpenAI 模型
-            if model_name.startswith("gpt"):
+            # OpenAI 或 DeepSeek 模型 (均使用 OpenAI 协议)
+            if model_name.startswith("gpt") or model_name.startswith("deepseek"):
                 return cls._create_openai_llm(model_name, **kwargs)
 
             # Gemini 模型
@@ -72,6 +74,21 @@ class LLMFactory:
             raise
 
     @classmethod
+    def _get_model_config(cls, model_name: str) -> dict:
+        """获取模型配置，支持跨提供商查找"""
+        config = cls.OPENAI_MODELS.get(model_name)
+        if config:
+            return config
+
+        config = cls.GEMINI_MODELS.get(model_name)
+        if config:
+            return config
+
+        # 默认配置
+        logger.warning(f"模型 {model_name} 不在预定义配置中，使用默认参数")
+        return {"max_tokens": 4096, "temperature": 0.1}
+
+    @classmethod
     def _create_openai_llm(cls, model_name: str, **kwargs) -> ChatOpenAI:
         """创建OpenAI模型"""
         # 获取API密钥
@@ -79,20 +96,39 @@ class LLMFactory:
         if not api_key:
             raise ValueError("未设置OPENAI_API_KEY环境变量")
 
-        # 获取模型配置
-        model_config = cls.OPENAI_MODELS.get(model_name, {})
+        # 获取API Base URL
+        base_url = kwargs.get('base_url') or os.getenv("OPENAI_API_BASE")
 
-        # 合并参数，用户传入的参数优先级更高
+        # 获取模型配置
+        model_config = cls._get_model_config(model_name)
+
+        # 合并参数
         params = {
             "api_key": api_key,
             "model": model_name,
             "temperature": kwargs.get('temperature', model_config.get('temperature', 0.1)),
-            "max_tokens": kwargs.get('max_tokens', model_config.get('max_tokens', 4096)),
         }
 
-        # 添加其他用户参数
+        # 针对某些网关冲突，如果用户没显式传 max_tokens，我们尝试从配置获取
+        max_tokens = kwargs.get('max_tokens') or model_config.get('max_tokens')
+        if max_tokens:
+            # 特殊处理：如果模型是 gemini 且走 OpenAI 兼容模式，
+            # 某些网关（如 AIGC）会自动添加参数导致冲突。
+            # 这种情况下，我们不设置顶层的 max_tokens，让网关使用默认值。
+            if "gemini" in model_name.lower():
+                logger.info(f"检测到 Gemini 模型走 OpenAI 兼容模式，为避免冲突，不显式设置 max_tokens")
+            else:
+                params["max_tokens"] = max_tokens
+
+        if base_url:
+            # 移除末尾的 /chat/completions，LangChain 会自动补全
+            base_url = base_url.replace("/chat/completions", "")
+            params["base_url"] = base_url
+            logger.info(f"使用自定义 API Base: {base_url}")
+
+        # 添加其他用户参数 (如 extra_body)
         params.update({k: v for k, v in kwargs.items()
-                    if k not in ['api_key', 'temperature', 'max_tokens']})
+                    if k not in ['api_key', 'temperature', 'max_tokens', 'base_url']})
 
         logger.info(f"创建OpenAI模型: {model_name}")
         return ChatOpenAI(**params)
@@ -100,13 +136,21 @@ class LLMFactory:
     @classmethod
     def _create_gemini_llm(cls, model_name: str, **kwargs) -> ChatGoogleGenerativeAI:
         """创建Google Gemini模型"""
+        # 获取API Base URL
+        api_base = kwargs.get('base_url') or os.getenv("GOOGLE_API_BASE")
+
+        # 如果配置了 api_base 且是方案 B (OpenAI 兼容模式)
+        if api_base and ("/v1" in api_base or "openai" in api_base.lower()):
+            logger.info(f"检测到 Gemini 使用 OpenAI 兼容模式 (方案 B), 转发至 OpenAI 类处理")
+            return cls._create_openai_llm(model_name, **kwargs)
+
         # 获取API密钥
         api_key = kwargs.get('api_key') or os.getenv("GOOGLE_API_KEY")
         if not api_key:
             raise ValueError("未设置GOOGLE_API_KEY环境变量")
 
         # 获取模型配置
-        model_config = cls.GEMINI_MODELS.get(model_name, {})
+        model_config = cls._get_model_config(model_name)
 
         # 合并参数
         params = {
@@ -134,7 +178,7 @@ class LLMFactory:
     @classmethod
     def get_model_provider(cls, model_name: str) -> LLMProvider:
         """获取模型对应的提供商"""
-        if model_name.startswith("gpt"):
+        if model_name.startswith("gpt") or model_name.startswith("deepseek"):
             return LLMProvider.OPENAI
         elif model_name.startswith("gemini"):
             return LLMProvider.GEMINI
@@ -145,15 +189,13 @@ class LLMFactory:
     def is_model_available(cls, model_name: str) -> bool:
         """检查模型是否可用（检查API密钥等）"""
         try:
-            provider = cls.get_model_provider(model_name)
-
-            if provider == LLMProvider.OPENAI:
+            # 只要能识别提供商且对应的 Key 存在即可
+            if model_name.startswith("gpt") or model_name.startswith("deepseek"):
                 return bool(os.getenv("OPENAI_API_KEY"))
-            elif provider == LLMProvider.GEMINI:
-                return bool(os.getenv("GOOGLE_API_KEY"))
-
-        except ValueError:
+            elif model_name.startswith("gemini"):
+                # Gemini 可能走 OpenAI 兼容模式，也可能走原生模式
+                return bool(os.getenv("GOOGLE_API_KEY") or os.getenv("OPENAI_API_KEY"))
+        except Exception:
             return False
-
         return False
 

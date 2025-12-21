@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import uuid
@@ -47,6 +48,7 @@ websocket_connections: Dict[str, WebSocket] = {}
 class TaskRequest(BaseModel):
     task_input: str
     model: Optional[str] = None  # 如果为None，使用环境变量中的默认模型
+    dry_run: bool = False        # 是否为模拟运行模式
 
 
 class TaskResponse(BaseModel):
@@ -80,10 +82,14 @@ class ConnectionManager:
     async def send_message(self, task_id: str, message: Dict[str, Any]):
         if task_id in self.active_connections:
             try:
+                logger.info(f"通过WebSocket发送消息到 {task_id}: {message}")
                 await self.active_connections[task_id].send_json(message)
+                logger.info(f"消息发送成功")
             except Exception as e:
                 logger.error(f"发送WebSocket消息失败: {str(e)}")
                 self.disconnect(task_id)
+        else:
+            logger.warning(f"任务 {task_id} 没有活跃的WebSocket连接")
 
 manager = ConnectionManager()
 
@@ -98,6 +104,67 @@ async def log_to_websocket(task_id: str, agent: str, action: str, data: Any = No
         "type": "log"
     }
     await manager.send_message(task_id, message)
+
+
+async def run_mock_task(task_id: str, task_request: TaskRequest):
+    """模拟执行ScholarFlow任务，用于验证前后端交互"""
+    try:
+        tasks[task_id]["status"] = "running"
+
+        # 等待一秒，确保前端 WebSocket 已连接
+        await asyncio.sleep(1)
+
+        await log_to_websocket(task_id, "system", "🚀 [测试模式] 任务开始执行")
+        await asyncio.sleep(1)
+
+        # 1. 模拟 Researcher
+        await log_to_websocket(task_id, "Researcher", "🔍 正在搜索 ArXiv 论文...")
+        await asyncio.sleep(2)
+        await log_to_websocket(task_id, "Researcher", "📚 找到 3 篇相关论文，正在解析 PDF...")
+        await asyncio.sleep(2)
+        await log_to_websocket(task_id, "Researcher", "✅ 文献调研完成，已生成研究综述。")
+
+        # 2. 模拟 Coder
+        await log_to_websocket(task_id, "Coder", "💻 正在根据综述编写 PyTorch 代码...")
+        await asyncio.sleep(3)
+        await log_to_websocket(task_id, "Coder", "✅ 代码生成完成：resnet_attention.py")
+
+        # 3. 模拟 Executor
+        await log_to_websocket(task_id, "Executor", "⚙️ 正在启动安全沙箱环境...")
+        await asyncio.sleep(1)
+        await log_to_websocket(task_id, "Executor", "🏃 正在运行实验代码...")
+        await asyncio.sleep(3)
+        await log_to_websocket(task_id, "Executor", "📊 实验运行成功，已捕获 2 张图表。")
+
+        # 4. 模拟 Reviewer
+        await log_to_websocket(task_id, "Reviewer", "🧐 正在评审实验结果和代码质量...")
+        await asyncio.sleep(2)
+        await log_to_websocket(task_id, "Reviewer", "🌟 评审通过！代码逻辑严密，结果符合预期。")
+
+        # 更新任务状态为完成
+        tasks[task_id]["status"] = "completed"
+        tasks[task_id]["result"] = {
+            "research_summary": "这是一个模拟的研究综述内容。",
+            "execution_artifacts": ["mock_plot_1.png", "mock_plot_2.png"]
+        }
+        tasks[task_id]["completed_at"] = datetime.now()
+
+        await log_to_websocket(task_id, "system", "🏁 任务执行完成")
+
+        # 显式发送状态更新消息，通知前端切换右侧面板
+        status_message = {
+            "type": "status",
+            "task_id": task_id,
+            "status": "completed",
+            "result": tasks[task_id]["result"]
+        }
+        logger.info(f"发送状态更新消息: {status_message}")
+        await manager.send_message(task_id, status_message)
+
+    except Exception as e:
+        logger.error(f"模拟任务执行失败 [{task_id}]: {str(e)}")
+        tasks[task_id]["status"] = "failed"
+        await log_to_websocket(task_id, "system", f"❌ 模拟任务失败: {str(e)}")
 
 
 async def run_scholar_flow_task(task_id: str, task_request: TaskRequest):
@@ -125,7 +192,12 @@ async def run_scholar_flow_task(task_id: str, task_request: TaskRequest):
         tasks[task_id]["result"] = result
         tasks[task_id]["completed_at"] = datetime.now()
 
-        await log_to_websocket(task_id, "system", "任务执行完成", {
+        await log_to_websocket(task_id, "system", "任务执行完成")
+
+        # 显式发送状态更新消息
+        await manager.send_message(task_id, {
+            "type": "status",
+            "task_id": task_id,
             "status": "completed",
             "result": result
         })
@@ -138,7 +210,13 @@ async def run_scholar_flow_task(task_id: str, task_request: TaskRequest):
         tasks[task_id]["error"] = str(e)
         tasks[task_id]["completed_at"] = datetime.now()
 
-        await log_to_websocket(task_id, "system", "任务执行失败", {
+        await log_to_websocket(task_id, "system", "任务执行失败")
+
+        # 显式发送状态更新消息
+        await manager.send_message(task_id, {
+            "type": "status",
+            "task_id": task_id,
+            "status": "failed",
             "error": str(e)
         })
 
@@ -160,7 +238,10 @@ async def create_task(task_request: TaskRequest, background_tasks: BackgroundTas
     }
 
     # 在后台执行任务
-    background_tasks.add_task(run_scholar_flow_task, task_id, task_request)
+    if task_request.dry_run:
+        background_tasks.add_task(run_mock_task, task_id, task_request)
+    else:
+        background_tasks.add_task(run_scholar_flow_task, task_id, task_request)
 
     return TaskResponse(
         task_id=task_id,

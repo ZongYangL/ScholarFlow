@@ -337,9 +337,6 @@ netstat -tulpn | grep :8000
 5. **依赖管理**：使用 `uv sync` 保持依赖同步
 6. **代码热重载**：开发启用 reload，生产关闭 reload
 
----
-
-🎉 **现在你拥有了完整的 ScholarFlow 启动和管理指南！**
 
 使用 `python start.py` 即可启动支持多模型的后端服务。
 

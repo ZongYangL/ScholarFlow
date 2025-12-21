@@ -5,7 +5,6 @@ from typing import List, Dict, Optional
 
 import chromadb
 import numpy as np
-from chromadb.config import Settings
 from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
@@ -79,6 +78,15 @@ class RAGService:
             metadatas = []
             ids = []
 
+            # 清洗元数据，确保所有值都是简单类型
+            clean_metadata = {}
+            if metadata:
+                for k, v in metadata.items():
+                    if isinstance(v, list):
+                        clean_metadata[k] = ", ".join(map(str, v))
+                    else:
+                        clean_metadata[k] = v
+
             for i, chunk in enumerate(chunks):
                 chunk_id = self._generate_chunk_id(chunk, paper_id, i)
                 chunk_metadata = {
@@ -86,7 +94,7 @@ class RAGService:
                     "title": title,
                     "chunk_index": i,
                     "chunk_count": len(chunks),
-                    **(metadata or {})
+                    **clean_metadata
                 }
 
                 documents.append(chunk)
