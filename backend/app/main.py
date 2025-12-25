@@ -1,13 +1,15 @@
 import asyncio
+import json
 import logging
 import os
 import uuid
 from datetime import datetime
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, AsyncGenerator
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -18,7 +20,10 @@ from backend.app.services.workflow import get_scholar_flow
 load_dotenv()
 
 # 配置日志
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.DEBUG,  # 改为 DEBUG 级别以查看更多信息
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
 logger = logging.getLogger(__name__)
 
 # 创建FastAPI应用
@@ -44,6 +49,11 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 tasks: Dict[str, Dict[str, Any]] = {}
 websocket_connections: Dict[str, WebSocket] = {}
 
+# SSE 消息队列：每个任务一个队列
+task_queues: Dict[str, asyncio.Queue] = {}
+# 队列访问锁，防止竞态条件
+task_queues_lock = asyncio.Lock()
+
 # 请求模型
 class TaskRequest(BaseModel):
     task_input: str
@@ -62,6 +72,13 @@ class TaskStatusResponse(BaseModel):
     status: str
     progress: Dict[str, Any]
     result: Optional[Dict[str, Any]] = None
+    fallback_mode: bool = False
+    research_report: Optional[str] = None
+    code_package: Optional[Dict[str, str]] = None
+    failure_reason: Optional[str] = None
+    failure_summary: Optional[str] = None
+    final_code: Optional[str] = None
+    final_error: Optional[str] = None
 
 
 # WebSocket连接管理
@@ -80,6 +97,9 @@ class ConnectionManager:
             logger.info(f"WebSocket连接断开: {task_id}")
 
     async def send_message(self, task_id: str, message: Dict[str, Any]):
+        # 添加调试日志
+        logger.debug(f"尝试发送消息，当前活跃连接: {list(self.active_connections.keys())}")
+
         if task_id in self.active_connections:
             try:
                 logger.info(f"通过WebSocket发送消息到 {task_id}: {message}")
@@ -88,14 +108,25 @@ class ConnectionManager:
             except Exception as e:
                 logger.error(f"发送WebSocket消息失败: {str(e)}")
                 self.disconnect(task_id)
+                # 保存消息到任务状态，供前端重新连接时获取
+                self._save_message_to_task(task_id, message)
         else:
-            logger.warning(f"任务 {task_id} 没有活跃的WebSocket连接")
+            logger.warning(f"任务 {task_id} 没有活跃的WebSocket连接，保存消息到任务状态")
+            logger.warning(f"当前活跃的连接列表: {list(self.active_connections.keys())}")
+            self._save_message_to_task(task_id, message)
+
+    def _save_message_to_task(self, task_id: str, message: Dict[str, Any]):
+        """保存消息到任务状态，供前端重新连接时获取"""
+        if task_id in tasks:
+            if "websocket_messages" not in tasks[task_id]:
+                tasks[task_id]["websocket_messages"] = []
+            tasks[task_id]["websocket_messages"].append(message)
 
 manager = ConnectionManager()
 
 
 async def log_to_websocket(task_id: str, agent: str, action: str, data: Any = None):
-    """发送日志到WebSocket"""
+    """发送日志到WebSocket（保留兼容性）"""
     message = {
         "timestamp": datetime.now().isoformat(),
         "agent": agent,
@@ -104,6 +135,31 @@ async def log_to_websocket(task_id: str, agent: str, action: str, data: Any = No
         "type": "log"
     }
     await manager.send_message(task_id, message)
+
+
+async def send_log_sse(task_id: str, agent: str, action: str, data: Any = None):
+    """通过 SSE 发送日志（新方法）"""
+    # 调试：打印当前所有队列
+    logger.debug(f"send_log_sse 被调用: task_id={task_id}, 当前队列列表: {list(task_queues.keys())}")
+
+    # 检查队列是否存在
+    if task_id not in task_queues:
+        logger.error(f"send_log_sse: 任务 {task_id} 的队列不存在，消息将丢失")
+        logger.error(f"当前存在的队列: {list(task_queues.keys())}")
+        return
+
+    message = {
+        "timestamp": datetime.now().isoformat(),
+        "agent": agent,
+        "action": action,
+        "data": data,
+        "type": "log"
+    }
+    try:
+        await task_queues[task_id].put(message)
+        logger.debug(f"SSE 日志已加入队列: [{agent}] {action}")
+    except Exception as e:
+        logger.error(f"SSE 日志发送失败: {str(e)}")
 
 
 async def run_mock_task(task_id: str, task_request: TaskRequest):
@@ -168,8 +224,31 @@ async def run_mock_task(task_id: str, task_request: TaskRequest):
 
 
 async def run_scholar_flow_task(task_id: str, task_request: TaskRequest):
-    """后台执行ScholarFlow任务"""
+    """后台执行ScholarFlow任务（使用 SSE）"""
     try:
+        # 创建 SSE 消息队列（如果不存在）
+        if task_id not in task_queues:
+            task_queues[task_id] = asyncio.Queue()
+            logger.info(f"为任务 {task_id} 创建 SSE 队列")
+
+        # 等待 SSE 连接建立（最多等待 2 秒）
+        max_wait = 20  # 最多等待 2 秒（20 * 0.1）
+        wait_count = 0
+        logger.info(f"等待任务 {task_id} 的 SSE 连接建立...")
+
+        # 检查是否有 SSE 连接正在监听这个队列
+        # 通过检查队列是否被访问来判断
+        while wait_count < max_wait:
+            # 如果队列已经有消费者（SSE 连接），就继续
+            # 这里我们简单地等待一小段时间
+            await asyncio.sleep(0.1)
+            wait_count += 1
+            # 简单策略：等待 0.5 秒后继续
+            if wait_count >= 5:
+                break
+
+        logger.info(f"任务 {task_id} 开始执行（等待了 {wait_count * 0.1} 秒）")
+
         # 确定使用的模型
         model = task_request.model or os.getenv("DEFAULT_LLM_MODEL", "gpt-3.5-turbo")
 
@@ -180,27 +259,69 @@ async def run_scholar_flow_task(task_id: str, task_request: TaskRequest):
         # 初始化工作流
         scholar_flow = get_scholar_flow(model)
 
+        # 设置task_id到工作流实例，用于日志发送
+        scholar_flow._current_task_id = task_id
+
         # 更新任务状态
         tasks[task_id]["status"] = "running"
-        await log_to_websocket(task_id, "system", "任务开始执行")
+        await send_log_sse(task_id, "system", "任务开始执行")
 
         # 执行工作流
         result = await scholar_flow.run(task_request.task_input)
 
+        # 检查任务是成功还是失败
+        task_status = result.get("task_status", "completed")
+
         # 更新任务状态
-        tasks[task_id]["status"] = "completed"
+        tasks[task_id]["status"] = task_status
         tasks[task_id]["result"] = result
         tasks[task_id]["completed_at"] = datetime.now()
 
-        await log_to_websocket(task_id, "system", "任务执行完成")
+        # 如果失败，保存失败信息
+        if task_status == "failed":
+            tasks[task_id]["failure_reason"] = result.get("failure_reason")
+            tasks[task_id]["failure_summary"] = result.get("failure_summary")
+            tasks[task_id]["final_code"] = result.get("final_code")
+            tasks[task_id]["final_error"] = result.get("final_error")
+            logger.warning(f"任务失败: {task_id}, 原因: {result.get('failure_reason')}")
+        else:
+            logger.info(f"任务完成: {task_id}")
 
-        # 显式发送状态更新消息
-        await manager.send_message(task_id, {
-            "type": "status",
-            "task_id": task_id,
-            "status": "completed",
-            "result": result
-        })
+        # 注意：不在这里发送日志，因为 workflow.run() 已经发送了
+
+        # 发送最终状态消息（携带完整信息）
+        if task_id in task_queues:
+            status_message = {
+                "type": "status",
+                "task_id": task_id,
+                "status": task_status,
+                "timestamp": datetime.now().isoformat()
+            }
+
+            # 如果失败，添加失败信息
+            if task_status == "failed":
+                status_message.update({
+                    "failure_reason": result.get("failure_reason"),
+                    "failure_summary": result.get("failure_summary"),
+                    "final_code": result.get("final_code"),
+                    "final_error": result.get("final_error")
+                })
+
+            await task_queues[task_id].put(status_message)
+
+        # 发送结束标记（携带最终状态）
+        if task_id in task_queues:
+            await task_queues[task_id].put({
+                "type": "end",
+                "task_id": task_id,
+                "final_status": task_status,
+                "timestamp": datetime.now().isoformat()
+            })
+            # 等待一小段时间确保消息被发送
+            await asyncio.sleep(0.5)
+            # 清理队列
+            del task_queues[task_id]
+            logger.info(f"任务结束，清理队列: {task_id}, 最终状态: {task_status}")
 
     except Exception as e:
         logger.error(f"任务执行失败 [{task_id}]: {str(e)}")
@@ -210,15 +331,26 @@ async def run_scholar_flow_task(task_id: str, task_request: TaskRequest):
         tasks[task_id]["error"] = str(e)
         tasks[task_id]["completed_at"] = datetime.now()
 
-        await log_to_websocket(task_id, "system", "任务执行失败")
+        await send_log_sse(task_id, "system", f"任务执行失败: {str(e)}")
 
-        # 显式发送状态更新消息
-        await manager.send_message(task_id, {
-            "type": "status",
-            "task_id": task_id,
-            "status": "failed",
-            "error": str(e)
-        })
+        # 发送状态更新消息
+        if task_id in task_queues:
+            await task_queues[task_id].put({
+                "type": "status",
+                "task_id": task_id,
+                "status": "failed",
+                "error": str(e),
+                "timestamp": datetime.now().isoformat()
+            })
+
+        # 发送结束标记
+        if task_id in task_queues:
+            await task_queues[task_id].put({"type": "end"})
+            # 等待一小段时间确保消息被发送
+            await asyncio.sleep(0.5)
+            # 清理队列
+            del task_queues[task_id]
+            logger.info(f"任务失败，清理队列: {task_id}")
 
 
 # API端点
@@ -257,12 +389,40 @@ async def get_task_status(task_id: str):
         raise HTTPException(status_code=404, detail="任务不存在")
 
     task = tasks[task_id]
-    return TaskStatusResponse(
-        task_id=task_id,
-        status=task["status"],
-        progress=task.get("progress", {}),
-        result=task.get("result")
-    )
+    result = task.get("result", {})
+
+    # 构建响应，包含降级模式的字段
+    response_data = {
+        "task_id": task_id,
+        "status": task["status"],
+        "progress": task.get("progress", {}),
+        "result": result,
+        "fallback_mode": result.get("fallback_mode", False) if result else False,
+        "research_report": result.get("research_report") if result else None,
+        "code_package": result.get("code_package") if result else None,
+        "failure_reason": task.get("failure_reason"),
+        "failure_summary": task.get("failure_summary"),
+        "final_code": task.get("final_code"),
+        "final_error": task.get("final_error")
+    }
+
+    return TaskStatusResponse(**response_data)
+
+
+@app.get("/api/task/{task_id}/messages")
+async def get_task_messages(task_id: str):
+    """获取任务的WebSocket消息历史"""
+    if task_id not in tasks:
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+    task = tasks[task_id]
+    messages = task.get("websocket_messages", [])
+
+    return {
+        "task_id": task_id,
+        "messages": messages,
+        "count": len(messages)
+    }
 
 
 @app.get("/api/models")
@@ -343,7 +503,93 @@ async def get_task_artifacts(task_id: str):
     }
 
 
-# WebSocket端点
+# SSE 端点（新）
+@app.get("/api/task/{task_id}/stream")
+async def stream_task_logs(task_id: str):
+    """SSE 端点：实时推送任务日志"""
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        """生成 SSE 事件流"""
+        # 为这个任务创建队列（如果不存在）
+        if task_id not in task_queues:
+            task_queues[task_id] = asyncio.Queue()
+            logger.info(f"SSE 端点为任务 {task_id} 创建队列")
+
+        queue = task_queues[task_id]
+        logger.info(f"SSE 连接建立: {task_id}，队列已就绪")
+
+        try:
+            # 发送初始连接消息
+            initial_message = {
+                "type": "connected",
+                "task_id": task_id,
+                "timestamp": datetime.now().isoformat()
+            }
+            yield f"data: {json.dumps(initial_message)}\n\n"
+
+            # 如果任务已存在，发送初始状态
+            if task_id in tasks:
+                status_message = {
+                    "type": "status",
+                    "task_id": task_id,
+                    "status": tasks[task_id]["status"],
+                    "timestamp": datetime.now().isoformat()
+                }
+                yield f"data: {json.dumps(status_message)}\n\n"
+
+            # 持续推送消息
+            message_count = 0
+            while True:
+                try:
+                    # 从队列获取消息，设置超时避免无限等待
+                    logger.debug(f"SSE 等待队列消息: {task_id}, 当前队列大小: {queue.qsize()}")
+                    message = await asyncio.wait_for(queue.get(), timeout=30.0)
+                    message_count += 1
+                    logger.info(f"SSE 收到消息 #{message_count}: {task_id}, type={message.get('type')}, agent={message.get('agent')}")
+
+                    # 如果是结束消息，发送后退出
+                    if message.get('type') == 'end':
+                        yield f"data: {json.dumps(message)}\n\n"
+                        logger.info(f"SSE 任务结束: {task_id}, 共发送 {message_count} 条消息")
+                        break
+
+                    # 发送消息
+                    yield f"data: {json.dumps(message)}\n\n"
+                    logger.debug(f"SSE 消息已发送: {task_id}, #{message_count}")
+
+                except asyncio.TimeoutError:
+                    # 发送心跳包，保持连接
+                    logger.debug(f"SSE 超时，发送心跳: {task_id}")
+                    heartbeat = {
+                        "type": "heartbeat",
+                        "timestamp": datetime.now().isoformat()
+                    }
+                    yield f"data: {json.dumps(heartbeat)}\n\n"
+
+        except asyncio.CancelledError:
+            logger.info(f"SSE 客户端断开连接: {task_id}")
+        except Exception as e:
+            logger.error(f"SSE 连接异常: {task_id}, 错误: {str(e)}")
+            import traceback
+            logger.error(f"SSE 异常堆栈: {traceback.format_exc()}")
+        finally:
+            # 不要立即删除队列，因为任务可能还在执行
+            # 队列会在任务完成时被清理
+            logger.info(f"SSE 连接关闭: {task_id}，保留队列供任务继续使用")
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # 禁用 nginx 缓冲
+            "Access-Control-Allow-Origin": "*",  # CORS
+        }
+    )
+
+
+# WebSocket端点（保留兼容性，后续可删除）
 @app.websocket("/ws/logs/{task_id}")
 async def websocket_endpoint(websocket: WebSocket, task_id: str):
     """WebSocket实时日志推送"""
@@ -359,19 +605,44 @@ async def websocket_endpoint(websocket: WebSocket, task_id: str):
                 "progress": tasks[task_id].get("progress", {})
             })
 
-        # 保持连接
-        while True:
-            try:
-                # 等待客户端消息（心跳包）
-                data = await websocket.receive_text()
-                # 可以处理心跳包或其他客户端消息
-            except WebSocketDisconnect:
-                break
+            # 发送缓存的消息（如果前端重新连接）
+            if "websocket_messages" in tasks[task_id]:
+                cached_messages = tasks[task_id]["websocket_messages"]
+                logger.info(f"发送 {len(cached_messages)} 条缓存消息给重新连接的前端")
+                for message in cached_messages:
+                    try:
+                        await websocket.send_json(message)
+                    except Exception as e:
+                        logger.error(f"发送缓存消息失败: {str(e)}")
+                        break
+                # 清空缓存的消息
+                tasks[task_id]["websocket_messages"] = []
+
+        # 保持连接 - 使用非阻塞方式，避免阻塞消息发送
+        try:
+            while True:
+                # 使用超时避免无限阻塞
+                try:
+                    data = await asyncio.wait_for(websocket.receive_text(), timeout=1.0)
+                    # 处理心跳包
+                    if data == "ping":
+                        await websocket.send_text("pong")
+                except asyncio.TimeoutError:
+                    # 超时是正常的，继续循环
+                    continue
+                except WebSocketDisconnect:
+                    logger.info(f"WebSocket客户端主动断开连接: {task_id}")
+                    break
+        except Exception as e:
+            logger.error(f"WebSocket连接异常: {task_id}, 错误: {str(e)}")
 
     except WebSocketDisconnect:
-        pass
+        logger.info(f"WebSocket连接断开: {task_id}")
+    except Exception as e:
+        logger.error(f"WebSocket端点异常: {task_id}, 错误: {str(e)}")
     finally:
         manager.disconnect(task_id)
+        logger.debug(f"WebSocket连接清理完成: {task_id}")
 
 
 # 健康检查
@@ -383,6 +654,33 @@ async def health_check():
         "timestamp": datetime.now().isoformat(),
         "version": "1.0.0"
     }
+
+
+@app.get("/api/download/{file_path:path}")
+async def download_file(file_path: str):
+    """下载文件（强制下载而不是在浏览器中打开）"""
+    from pathlib import Path
+
+    # 安全检查：确保文件在 static 目录下
+    if not file_path.startswith("static/"):
+        raise HTTPException(status_code=400, detail="无效的文件路径")
+
+    full_path = Path(file_path)
+    if not full_path.exists():
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    # 获取文件名
+    filename = full_path.name
+
+    # 返回文件，设置 Content-Disposition 为 attachment 强制下载
+    return FileResponse(
+        path=str(full_path),
+        filename=filename,
+        media_type='application/octet-stream',
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"'
+        }
+    )
 
 
 # 根路径

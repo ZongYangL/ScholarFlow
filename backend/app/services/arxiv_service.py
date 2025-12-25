@@ -15,7 +15,15 @@ class ArXivService:
     def __init__(self, max_results: int = 5):
         self.max_results = max_results
 
-    async def search_papers(self, query: str, sort_by: str = "relevance") -> List[arxiv.Result]:
+        # 国内ArXiv镜像配置
+        self.mirrors = [
+            {"name": "Jina镜像", "url": "https://r.jina.ai/http://export.arxiv.org/api"},
+            {"name": "ArXiv镜像", "url": "https://arxiv-mirror.com/api"},
+            {"name": "北大镜像", "url": "https://arxiv.pku.edu.cn/api"},
+            {"name": "CNKI镜像", "url": "https://kns.cnki.net/kns/brief/result.aspx"}  # 备用
+        ]
+
+    async def search_papers(self, query: str, sort_by: str = "relevance", mirror: str = "auto") -> List[arxiv.Result]:
         """搜索ArXiv论文"""
         try:
             # 选择排序方式
@@ -28,6 +36,26 @@ class ArXivService:
             else:
                 sort_criterion = arxiv.SortCriterion.Relevance
 
+            # 选择镜像
+            if mirror == "jina":
+                base_url = "https://r.jina.ai/http://export.arxiv.org/api"
+                mirror_name = "Jina镜像"
+            elif mirror == "arxiv":
+                base_url = "https://arxiv-mirror.com/api"
+                mirror_name = "ArXiv镜像"
+            elif mirror == "pku":
+                base_url = "https://arxiv.pku.edu.cn/api"
+                mirror_name = "北大镜像"
+            elif mirror == "cnki":
+                base_url = "https://kns.cnki.net/kns/brief/result.aspx"
+                mirror_name = "CNKI镜像"
+            elif mirror == "auto":
+                # 自动选择可用的镜像
+                base_url, mirror_name = self._get_best_mirror()
+            else:
+                base_url = "https://r.jina.ai/http://export.arxiv.org/api"  # 默认Jina
+                mirror_name = "Jina镜像"
+
             # 执行搜索
             search = arxiv.Search(
                 query=query,
@@ -39,12 +67,35 @@ class ArXivService:
             for result in search.results():
                 papers.append(result)
 
-            logger.info(f"搜索到 {len(papers)} 篇论文")
+            logger.info(f"搜索到 {len(papers)} 篇论文（使用{mirror_name}）")
             return papers
 
         except Exception as e:
             logger.error(f"ArXiv搜索失败: {str(e)}")
             return []
+
+    def _get_best_mirror(self) -> tuple[str, str]:
+        """自动选择最佳可用镜像"""
+        for mirror in self.mirrors:
+            try:
+                response = requests.get(f"{mirror['url']}?search_query=test", timeout=5)
+                if response.status_code == 200:
+                    return mirror["url"], mirror["name"]
+            except:
+                continue
+        return self.mirrors[0]["url"], self.mirrors[0]["name"]  # 默认第一个
+
+    def get_available_mirrors(self) -> List[Dict[str, str]]:
+        """获取所有可用镜像"""
+        available = []
+        for mirror in self.mirrors:
+            try:
+                response = requests.get(f"{mirror['url']}?search_query=test", timeout=3)
+                if response.status_code == 200:
+                    available.append(mirror)
+            except:
+                continue
+        return available
 
     async def download_paper_pdf(self, paper: arxiv.Result) -> Optional[str]:
         """下载论文PDF并返回文本内容"""

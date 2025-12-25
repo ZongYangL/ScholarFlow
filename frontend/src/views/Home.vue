@@ -11,6 +11,19 @@
 
       <!-- 主要内容 -->
       <el-main class="main-content">
+        <!-- 连接状态指示器 -->
+        <div class="ws-status-indicator" v-if="currentTask">
+          <span class="status-dot" :class="wsConnectionStatus"></span>
+          <span class="status-text">
+            连接状态: {{
+              wsConnectionStatus === 'connected' ? '已连接' :
+              wsConnectionStatus === 'connecting' ? '连接中' :
+              wsConnectionStatus === 'reconnecting' ? '重连中' :
+              '已断开'
+            }}
+          </span>
+        </div>
+
         <!-- 任务输入区域 -->
         <el-card class="task-card">
           <template #header>
@@ -151,18 +164,97 @@
                 <div style="margin-left: 15px;">正在处理中...</div>
               </div>
 
-              <div v-else-if="currentTask.status === 'completed'" class="success-state">
+              <div v-else-if="currentTask.status === 'completed' || currentTask.status === 'completed_with_fallback'" class="success-state">
+                <!-- 降级模式提示 -->
+                <el-alert
+                  v-if="currentTask.fallback_mode"
+                  title="代码执行失败，但已生成完整的研究报告和代码包"
+                  type="warning"
+                  :closable="false"
+                  show-icon
+                  style="margin-bottom: 20px"
+                >
+                  <template #default>
+                    <p>虽然代码在自动执行环境中遇到问题，但我们已为您准备了：</p>
+                    <ul style="margin: 10px 0; padding-left: 20px">
+                      <li>📄 完整的文献研究报告</li>
+                      <li>💻 可在本地运行的代码包</li>
+                      <li>📖 详细的运行指南</li>
+                    </ul>
+                  </template>
+                </el-alert>
+
                 <el-descriptions title="任务结果" :column="1" border>
                   <el-descriptions-item label="任务输入">
                     {{ currentTask.task_input }}
                   </el-descriptions-item>
                   <el-descriptions-item label="执行状态">
-                    <el-tag type="success">完成</el-tag>
+                    <el-tag
+                      :type="currentTask.fallback_mode ? 'warning' : 'success'"
+                    >
+                      {{ currentTask.fallback_mode ? '降级完成' : '完成' }}
+                    </el-tag>
                   </el-descriptions-item>
                 </el-descriptions>
 
-                <!-- 生成的文件 -->
-                <div v-if="artifacts.length > 0" class="artifacts-section">
+                <!-- 研究报告（降级模式） -->
+                <div v-if="currentTask.fallback_mode && currentTask.research_report" class="report-section" style="margin-top: 20px">
+                  <h4>📄 研究报告</h4>
+                  <el-button
+                    type="primary"
+                    @click="downloadFile(currentTask.research_report, '研究报告.md')"
+                    style="margin-top: 10px"
+                  >
+                    <el-icon><Download /></el-icon>
+                    下载研究报告
+                  </el-button>
+                </div>
+
+                <!-- 代码包（降级模式） -->
+                <div v-if="currentTask.fallback_mode && currentTask.code_package" class="code-package-section" style="margin-top: 20px">
+                  <h4>💻 代码包</h4>
+                  <div class="code-files" style="margin-top: 10px">
+                    <div class="artifact-item">
+                      <el-icon><Document /></el-icon>
+                      <span class="artifact-name">main.py</span>
+                      <el-button
+                        type="primary"
+                        link
+                        @click="downloadFile(currentTask.code_package.main_code, 'main.py')"
+                        size="small"
+                      >
+                        下载
+                      </el-button>
+                    </div>
+                    <div class="artifact-item">
+                      <el-icon><Document /></el-icon>
+                      <span class="artifact-name">requirements.txt</span>
+                      <el-button
+                        type="primary"
+                        link
+                        @click="downloadFile(currentTask.code_package.requirements, 'requirements.txt')"
+                        size="small"
+                      >
+                        下载
+                      </el-button>
+                    </div>
+                    <div class="artifact-item">
+                      <el-icon><Document /></el-icon>
+                      <span class="artifact-name">README.md</span>
+                      <el-button
+                        type="primary"
+                        link
+                        @click="downloadFile(currentTask.code_package.readme, 'README.md')"
+                        size="small"
+                      >
+                        下载
+                      </el-button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 生成的文件（正常模式） -->
+                <div v-if="!currentTask.fallback_mode && artifacts.length > 0" class="artifacts-section" style="margin-top: 20px">
                   <h4>📁 生成的文件</h4>
                   <div v-for="artifact in artifacts" :key="artifact.filename" class="artifact-item">
                     <el-icon><Document /></el-icon>
@@ -185,8 +277,57 @@
                 <el-result
                   icon="error"
                   title="任务执行失败"
-                  :sub-title="currentTask.error || '未知错误'"
+                  :sub-title="currentTask.failure_reason || currentTask.error || '代码执行失败'"
                 >
+                  <template #default>
+                    <!-- 失败原因 -->
+                    <div v-if="currentTask.failure_summary" class="failure-info">
+                      <el-alert
+                        :title="currentTask.failure_summary"
+                        type="error"
+                        :closable="false"
+                        show-icon
+                        style="margin-bottom: 20px"
+                      />
+                    </div>
+
+                    <!-- 最后的代码 -->
+                    <div v-if="currentTask.final_code" class="final-code-section" style="margin-bottom: 20px">
+                      <h4 style="margin-bottom: 10px">📝 最后生成的代码</h4>
+                      <el-input
+                        v-model="currentTask.final_code"
+                        type="textarea"
+                        :rows="10"
+                        readonly
+                        class="code-textarea"
+                        style="font-family: 'Courier New', monospace"
+                      />
+                      <el-button
+                        type="primary"
+                        size="small"
+                        @click="copyCode(currentTask.final_code)"
+                        style="margin-top: 10px"
+                      >
+                        复制代码
+                      </el-button>
+                    </div>
+
+                    <!-- 错误日志 -->
+                    <div v-if="currentTask.final_error" class="error-logs-section">
+                      <h4 style="margin-bottom: 10px">🐛 错误日志</h4>
+                      <el-input
+                        v-model="currentTask.final_error"
+                        type="textarea"
+                        :rows="8"
+                        readonly
+                        class="error-textarea"
+                        style="font-family: 'Courier New', monospace"
+                      />
+                    </div>
+                  </template>
+                  <template #extra>
+                    <el-button type="primary" @click="currentTask = null">返回</el-button>
+                  </template>
                 </el-result>
               </div>
             </div>
@@ -207,7 +348,7 @@ import type { TaskForm, Task, Log, Artifact } from '@/types'
 // 响应式数据
 const taskForm = reactive<TaskForm & { dry_run: boolean }>({
   task_input: '',
-  model: 'gemini-3-pro-preview',
+  model: 'deepseek-coder',
   dry_run: false
 })
 
@@ -223,8 +364,11 @@ const currentStep = ref(0)
 // API 基础URL
 const API_BASE = 'http://localhost:8000/api'
 
-// WebSocket连接
-let websocket: WebSocket | null = null
+// SSE 连接管理（替换 WebSocket）
+let eventSource: EventSource | null = null
+
+// 连接状态
+const wsConnectionStatus = ref<'disconnected' | 'connecting' | 'connected' | 'reconnecting'>('disconnected')
 
 // 提交任务
 const submitTask = async () => {
@@ -239,16 +383,22 @@ const submitTask = async () => {
     artifacts.value = []
     currentStep.value = 0
 
+    // 先创建任务获取 task_id，但不立即执行
     const response = await axios.post(`${API_BASE}/task/create`, taskForm)
+    const taskId = response.data.task_id
+
     currentTask.value = {
-      task_id: response.data.task_id,
+      task_id: taskId,
       status: response.data.status,
       task_input: taskForm.task_input,
       iteration_count: 0
     }
 
-    // 连接WebSocket
-    connectWebSocket(response.data.task_id)
+    // 立即连接 SSE（在任务开始执行前）
+    connectSSE(taskId)
+
+    // 等待一小段时间确保 SSE 连接建立
+    await new Promise(resolve => setTimeout(resolve, 100))
 
     ElMessage.success('任务创建成功，正在处理...')
 
@@ -259,38 +409,67 @@ const submitTask = async () => {
   }
 }
 
-// 连接WebSocket
-const connectWebSocket = (taskId: string) => {
-  const wsUrl = `ws://localhost:8000/ws/logs/${taskId}`
-  websocket = new WebSocket(wsUrl)
-
-  websocket.onopen = () => {
-    console.log('WebSocket连接已建立')
+// 连接 SSE（替换 WebSocket）
+const connectSSE = (taskId: string) => {
+  // 如果已有连接，先关闭
+  if (eventSource) {
+    eventSource.close()
+    eventSource = null
   }
 
-  websocket.onmessage = (event) => {
+  const sseUrl = `${API_BASE}/task/${taskId}/stream`
+  console.log('🔗 正在连接 SSE:', sseUrl)
+  wsConnectionStatus.value = 'connecting'
+
+  eventSource = new EventSource(sseUrl)
+
+  eventSource.onopen = () => {
+    console.log('✅ SSE 连接已建立')
+    wsConnectionStatus.value = 'connected'
+    ElMessage.success('连接已建立')
+  }
+
+  eventSource.onmessage = (event) => {
     try {
       const data = JSON.parse(event.data)
-      console.log('收到WebSocket消息:', data)
+      console.log('收到 SSE 消息:', data)
 
-      if (data.type === 'log') {
+      if (data.type === 'connected') {
+        console.log('SSE 连接确认:', data.task_id)
+      } else if (data.type === 'log') {
         addLog(data)
         updateStep(data.agent)
       } else if (data.type === 'status') {
         console.log('更新任务状态:', data.status)
         updateTaskStatus(data)
+      } else if (data.type === 'end') {
+        console.log('任务结束，关闭 SSE 连接')
+        // 主动查询最终状态（兜底）
+        fetchFinalTaskStatus(data.task_id, data.final_status)
+        if (eventSource) {
+          eventSource.close()
+          eventSource = null
+        }
+        wsConnectionStatus.value = 'disconnected'
+      } else if (data.type === 'heartbeat') {
+        // 心跳包，保持连接
+        console.log('收到心跳包')
       }
     } catch (e) {
-      console.error('解析WebSocket消息失败:', e)
+      console.error('解析 SSE 消息失败:', e)
     }
   }
 
-  websocket.onclose = () => {
-    console.log('WebSocket连接已关闭')
-  }
+  eventSource.onerror = (error) => {
+    console.error('❌ SSE 连接错误:', error)
+    wsConnectionStatus.value = 'disconnected'
 
-  websocket.onerror = (error) => {
-    console.error('WebSocket错误:', error)
+    // EventSource 会自动重连，无需手动处理
+    // 如果连接关闭，清理资源
+    if (eventSource && eventSource.readyState === EventSource.CLOSED) {
+      console.log('SSE 连接已关闭')
+      eventSource = null
+    }
   }
 }
 
@@ -332,10 +511,14 @@ const updateTaskStatus = async (statusData: any) => {
   console.log('currentTask.value:', currentTask.value)
 
   if (currentTask.value) {
-    // 使用Object.assign确保Vue能检测到变化
+    // 使用Object.assign确保Vue能检测到变化，包括失败信息
     const updatedTask = Object.assign({}, currentTask.value, {
       status: statusData.status,
-      result: statusData.result
+      result: statusData.result,
+      failure_reason: statusData.failure_reason,
+      failure_summary: statusData.failure_summary,
+      final_code: statusData.final_code,
+      final_error: statusData.final_error
     })
 
     console.log('更新后的任务状态:', updatedTask)
@@ -355,12 +538,45 @@ const updateTaskStatus = async (statusData: any) => {
       isProcessing.value = false
       ElNotification({
         title: '任务失败',
-        message: '研究任务执行失败，请查看日志',
+        message: statusData.failure_reason || '研究任务执行失败',
         type: 'error'
       })
     }
   } else {
     console.log('currentTask.value为空，无法更新状态')
+  }
+}
+
+// 获取最终任务状态（兜底机制）
+const fetchFinalTaskStatus = async (taskId: string, finalStatus?: string) => {
+  console.log('查询最终任务状态:', taskId, finalStatus)
+
+  try {
+    const response = await axios.get(`${API_BASE}/task/${taskId}/status`)
+    const taskData = response.data
+
+    console.log('查询到的最终状态:', taskData)
+
+    if (currentTask.value && currentTask.value.task_id === taskId) {
+      // 更新任务状态
+      currentTask.value = {
+        ...currentTask.value,
+        status: taskData.status,
+        ...taskData
+      }
+
+      // 停止处理状态
+      isProcessing.value = false
+
+      // 如果成功，加载生成的文件
+      if (taskData.status === 'completed') {
+        await loadArtifacts()
+      }
+    }
+  } catch (error) {
+    console.error('查询最终状态失败:', error)
+    // 如果查询失败，至少停止处理状态
+    isProcessing.value = false
   }
 }
 
@@ -383,9 +599,9 @@ const clearTask = () => {
   artifacts.value = []
   currentStep.value = 0
   taskForm.task_input = ''
-  if (websocket) {
-    websocket.close()
-    websocket = null
+  if (eventSource) {
+    eventSource.close()
+    eventSource = null
   }
 }
 
@@ -401,6 +617,49 @@ const downloadArtifact = (artifact: Artifact) => {
   }
 }
 
+// 下载文件（通用）
+const downloadFile = async (filePath: string, filename: string) => {
+  try {
+    // 使用专门的下载 API
+    const url = `http://localhost:8000/api/download/${filePath}`
+    console.log('下载文件:', url)
+
+    // 使用 fetch 获取文件内容
+    const response = await fetch(url)
+    if (!response.ok) {
+      throw new Error('文件下载失败')
+    }
+
+    const blob = await response.blob()
+    const blobUrl = window.URL.createObjectURL(blob)
+
+    // 创建下载链接
+    const link = document.createElement('a')
+    link.href = blobUrl
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+
+    // 清理
+    document.body.removeChild(link)
+    window.URL.revokeObjectURL(blobUrl)
+
+    ElMessage.success(`${filename} 下载成功`)
+  } catch (error) {
+    console.error('下载失败:', error)
+    ElMessage.error('文件下载失败')
+  }
+}
+
+// 复制代码
+const copyCode = (code: string) => {
+  navigator.clipboard.writeText(code).then(() => {
+    ElMessage.success('代码已复制到剪贴板')
+  }).catch(() => {
+    ElMessage.error('复制失败')
+  })
+}
+
 // 格式化时间
 const formatTime = (timestamp: string): string => {
   try {
@@ -408,6 +667,32 @@ const formatTime = (timestamp: string): string => {
   } catch (e) {
     return timestamp
   }
+}
+
+// SSE 调试辅助函数
+const debugSSE = () => {
+  console.log('🔍 SSE 调试信息:')
+  console.log('   连接状态:', wsConnectionStatus.value)
+  console.log('   EventSource readyState:', eventSource ? eventSource.readyState : 'null')
+  console.log('   EventSource URL:', eventSource ? eventSource.url : 'null')
+  console.log('   currentTask:', currentTask.value?.task_id || 'null')
+
+  // EventSource readyState说明
+  const readyStateMap: Record<number, string> = {
+    0: 'CONNECTING',
+    1: 'OPEN',
+    2: 'CLOSED'
+  }
+
+  if (eventSource) {
+    console.log('   readyState说明:', readyStateMap[eventSource.readyState] || 'UNKNOWN')
+  }
+}
+
+// 将调试函数暴露到全局（仅开发环境）
+if (typeof window !== 'undefined') {
+  ;(window as any).debugSSE = debugSSE
+  console.log('🔧 debugSSE() 函数已暴露到全局，可以在console中调用')
 }
 
 // 监控任务状态变化用于调试
@@ -421,11 +706,185 @@ watchEffect(() => {
   }
 })
 
+// 页面可见性检测 - 当用户切换回页面时检查连接
+const handleVisibilityChange = () => {
+  if (document.visibilityState === 'visible' && currentTask.value && currentTask.value.status === 'running') {
+    console.log('页面变为可见，检查 SSE 连接')
+
+      // 如果 SSE 未连接或已关闭，重新连接
+      if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
+        console.log('SSE 连接已断开，重新连接')
+        if (currentTask.value && currentTask.value.task_id) {
+          connectSSE(currentTask.value.task_id)
+        }
+      }
+  }
+}
+
+// 监听页面可见性变化
+document.addEventListener('visibilitychange', handleVisibilityChange)
+
+// 错误处理 - 监听全局错误
+const handleGlobalError = (event: ErrorEvent) => {
+  console.error('全局错误:', event.error)
+  // SSE 会自动重连，无需手动处理
+}
+
+window.addEventListener('error', handleGlobalError)
+
+// 网络状态检测
+const handleOnline = () => {
+  console.log('网络已连接')
+      if (currentTask.value && currentTask.value.status === 'running') {
+        if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
+          console.log('网络恢复，重新连接 SSE')
+          if (currentTask.value.task_id) {
+            connectSSE(currentTask.value.task_id)
+          }
+        }
+      }
+}
+
+const handleOffline = () => {
+  console.log('网络已断开')
+  // SSE 会自动处理重连
+}
+
+window.addEventListener('online', handleOnline)
+window.addEventListener('offline', handleOffline)
+
+// 轮询相关（保留作为降级方案）
+let pollingInterval: number | null = null
+
+// API轮询降级机制（保留但不再使用，SSE 会自动重连）
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+const fallbackToPolling = () => {
+  console.log('降级到API轮询模式')
+
+  if (pollingInterval) {
+    clearInterval(pollingInterval)
+  }
+
+  pollingInterval = setInterval(async () => {
+    if (!currentTask.value) {
+      clearInterval(pollingInterval!)
+      return
+    }
+
+    try {
+      // 获取任务状态
+      const statusResponse = await axios.get(`${API_BASE}/task/${currentTask.value.task_id}/status`)
+      if (statusResponse.data.status !== currentTask.value.status) {
+        currentTask.value = { ...currentTask.value, status: statusResponse.data.status }
+
+        if (statusResponse.data.status === 'completed') {
+          isProcessing.value = false
+          await loadArtifacts()
+          ElNotification({
+            title: '任务完成',
+            message: '研究任务已成功完成！',
+            type: 'success'
+          })
+        } else if (statusResponse.data.status === 'failed') {
+          isProcessing.value = false
+          ElNotification({
+            title: '任务失败',
+            message: '研究任务执行失败，请查看日志',
+            type: 'error'
+          })
+        }
+      }
+
+      // 获取最新消息
+      const messagesResponse = await axios.get(`${API_BASE}/task/${currentTask.value.task_id}/messages`)
+      if (messagesResponse.data.messages) {
+        const newMessages = messagesResponse.data.messages
+
+        // 只添加新消息（避免重复）
+        newMessages.forEach((message: any) => {
+          const exists = logs.value.some(log =>
+            log.agent === message.agent &&
+            log.action === message.action &&
+            log.timestamp === message.timestamp
+          )
+
+          if (!exists) {
+            addLog(message)
+            updateStep(message.agent)
+          }
+        })
+      }
+
+    } catch (error) {
+      console.error('API轮询失败:', error)
+    }
+  }, 5000) // 5秒轮询一次
+}
+
+const stopPolling = () => {
+  if (pollingInterval) {
+    clearInterval(pollingInterval)
+    pollingInterval = null
+  }
+}
+
+// 将 SSE 状态变量暴露到全局window对象，便于调试
+// 注意：这仅用于开发调试，生产环境中应该移除
+if (typeof window !== 'undefined') {
+  ;(window as any).wsConnectionStatus = wsConnectionStatus
+  ;(window as any).eventSource = eventSource
+  console.log('🔧 SSE 调试变量已暴露到全局window对象')
+  console.log('   可以在console中访问: wsConnectionStatus, eventSource')
+}
+
+// 状态显示辅助函数
+const getStatusType = (status: string) => {
+  switch (status) {
+    case 'completed':
+      return 'success'
+    case 'failed':
+      return 'danger'
+    case 'pending':
+    case 'running':
+      return 'warning'
+    default:
+      return 'info'
+  }
+}
+
+const getStatusText = (status: string) => {
+  switch (status) {
+    case 'completed':
+      return '完成'
+    case 'failed':
+      return '失败'
+    case 'pending':
+      return '等待中'
+    case 'running':
+      return '运行中'
+    default:
+      return status
+  }
+}
+
 // 生命周期
 onUnmounted(() => {
-  if (websocket) {
-    websocket.close()
+  // 清理 SSE 连接
+  if (eventSource) {
+    eventSource.close()
+    eventSource = null
   }
+
+  // 清理定时器
+  stopPolling()
+
+  // 移除事件监听器
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  window.removeEventListener('error', handleGlobalError)
+  window.removeEventListener('online', handleOnline)
+  window.removeEventListener('offline', handleOffline)
+
+  console.log('组件卸载，清理完成')
 })
 </script>
 
@@ -601,5 +1060,61 @@ onUnmounted(() => {
     padding: 30px 20px;
   }
 }
-</style>
+    <style>
+      /* WebSocket状态指示器样式 */
+      .ws-status-indicator {
+        display: flex;
+        align-items: center;
+        padding: 10px 15px;
+        margin-bottom: 15px;
+        background: #f5f7fa;
+        border-radius: 6px;
+        border: 1px solid #e4e7ed;
+        font-size: 14px;
+      }
+
+      .status-dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        margin-right: 8px;
+        display: inline-block;
+      }
+
+      .status-dot.connected {
+        background: #67c23a;
+        box-shadow: 0 0 5px #67c23a;
+      }
+
+      .status-dot.connecting {
+        background: #e6a23c;
+        animation: pulse 1.5s infinite;
+      }
+
+      .status-dot.reconnecting {
+        background: #f56c6c;
+        animation: pulse 1s infinite;
+      }
+
+      .status-dot.disconnected {
+        background: #909399;
+      }
+
+      .status-text {
+        font-weight: 500;
+        color: #303133;
+      }
+
+      .reconnect-count {
+        margin-left: 10px;
+        color: #909399;
+        font-size: 12px;
+      }
+
+      @keyframes pulse {
+        0% { opacity: 1; }
+        50% { opacity: 0.5; }
+        100% { opacity: 1; }
+      }
+    </style>
 
