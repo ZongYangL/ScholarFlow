@@ -1,34 +1,99 @@
 # Python-generated files
 __pycache__/
 *.py[oc]
+*.pyo
+*.pyd
+.Python
 build/
+develop-eggs/
 dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
 wheels/
-*.egg-info
+*.egg-info/
+.installed.cfg
+*.egg
 
 # Virtual environments
 .venv/
+venv/
+ENV/
+env/
 
 # Environment variables
 .env
+.env.local
+.env.*.local
 
-# Local directories and files
+# Backend specific directories
+backend/static/
+backend/temp/
+backend/logs/
+backend/chroma_db/
+backend/modelscope_cache/
+
+# Frontend specific directories
+frontend/dist/          # 构建输出目录（应该忽略）
+frontend/node_modules/  # NPM 依赖目录（应该忽略）
+# frontend/public/        # 静态资源目录（如果包含临时文件则忽略）
+
+# Shared directories
 static/
 temp/
 logs/
 chroma_db/
+
+# Output files (backend generated)
 output*.png
+output*.jpg
+output*.pdf
+backend/main_*.py
+backend/requirements_*.txt
+backend/README_*.md
+backend/LOCAL_GUIDE_*.md
+backend/research_report_*.md
+
+# Logs
 *.log
 
 # IDE
 .vscode/
 .idea/
+*.swp
+*.swo
+*~
 
 # OS
 .DS_Store
 Thumbs.db
+*.bak
 
 # Testing
 .pytest_cache/
 .coverage
 htmlcov/
+.tox/
+.hypothesis/
+
+# UV specific
+uv.lock
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# pyenv
+.python-version
+
+# mypy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Pyre type checker
+.pyre/

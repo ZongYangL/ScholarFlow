@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import os
 from pathlib import Path
 from typing import List, Dict, Optional
 
@@ -27,9 +28,52 @@ class RAGService:
             metadata={"hnsw:space": "cosine"}
         )
 
-        # 初始化嵌入模型（使用轻量级模型）
+        # 初始化嵌入模型（支持多源）
         try:
-            self.embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
+            embedding_source = os.getenv("EMBEDDING_SOURCE", "modelscope").lower()
+
+            if embedding_source == "modelscope":
+                # 使用ModelScope国内镜像
+                logger.info("使用ModelScope作为嵌入模型源")
+                # 设置ModelScope环境变量
+                os.environ["MODELSCOPE_API_KEY"] = os.getenv("MODELSCOPE_API_KEY", "")
+                os.environ["MODELSCOPE_BASE_URL"] = "https://modelscope.cn/api/v1"
+
+                # 尝试从ModelScope加载模型
+                try:
+                    import importlib.util
+                    if importlib.util.find_spec("modelscope") is None:
+                        raise ImportError("modelscope包未安装")
+
+                    from modelscope.hub.snapshot_download import snapshot_download
+
+                    logger.info("检测到modelscope包，尝试下载模型...")
+
+                    # 下载模型到本地缓存
+                    model_dir = snapshot_download('AI-ModelScope/all-MiniLM-L6-v2',
+                                                cache_dir='./modelscope_cache')
+                    logger.info(f"ModelScope模型下载完成: {model_dir}")
+
+                    # 使用本地路径初始化SentenceTransformer
+                    self.embedding_model = SentenceTransformer(model_dir)
+                    logger.info("成功从ModelScope加载嵌入模型")
+
+                except ImportError as e:
+                    logger.warning(f"modelscope包未安装或导入失败: {str(e)}，尝试使用HuggingFace")
+                    self.embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
+                except Exception as e:
+                    logger.warning(f"ModelScope加载失败，降级到HuggingFace: {str(e)}")
+                    self.embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
+
+            elif embedding_source == "huggingface":
+                # 使用HuggingFace（需要代理）
+                logger.info("使用HuggingFace作为嵌入模型源")
+                self.embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
+            else:
+                # 默认使用ModelScope
+                logger.info("使用默认ModelScope源")
+                self.embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
+
         except Exception as e:
             logger.error(f"加载嵌入模型失败: {str(e)}")
             self.embedding_model = None

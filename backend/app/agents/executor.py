@@ -2,12 +2,12 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Dict, Any
 
 from backend.app.models.state import ScholarState, ExecutionResult
-
 from .base import BaseAgent
 
 logger = logging.getLogger(__name__)
@@ -16,11 +16,15 @@ logger = logging.getLogger(__name__)
 class ExecutorAgent(BaseAgent):
     """代码执行器智能体"""
 
-    def __init__(self, llm=None, timeout=30):
+    def __init__(self, llm=None, timeout=300):  # 增加到 5 分钟
         super().__init__(llm)
         self.timeout = timeout
         self.temp_dir = Path("temp")
         self.static_dir = Path("static")
+
+        # 获取当前虚拟环境的 Python 解释器路径
+        self.python_executable = sys.executable
+        logger.info(f"使用 Python 解释器: {self.python_executable}")
 
         # 确保目录存在
         self.temp_dir.mkdir(exist_ok=True)
@@ -74,14 +78,20 @@ class ExecutorAgent(BaseAgent):
             temp_file_path = f.name
 
         try:
-            # 执行代码
+            # 使用虚拟环境的 Python 执行代码
+            logger.info(f"执行代码: {self.python_executable} {temp_file_path}")
+            logger.info(f"工作目录: {self.temp_dir}")
+            logger.info(f"超时限制: {self.timeout} 秒")
+
             result = subprocess.run(
-                ['python', temp_file_path],
+                [self.python_executable, temp_file_path],  # 使用虚拟环境的 Python
                 capture_output=True,
                 text=True,
                 timeout=self.timeout,
                 cwd=self.temp_dir  # 设置工作目录
             )
+
+            logger.info(f"代码执行完成，返回码: {result.returncode}")
 
             # 收集生成的文件
             artifacts = self._collect_artifacts()

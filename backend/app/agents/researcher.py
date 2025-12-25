@@ -24,14 +24,17 @@ class ResearcherAgent(BaseAgent):
         try:
             # 1. 从用户输入中提取关键词
             keywords = self.arxiv_service.extract_keywords_from_query(state["task_input"])
+            await self._send_websocket_log("Researcher", f"提取关键词: {', '.join(keywords)}")
 
             # 2. 搜索ArXiv论文
+            await self._send_websocket_log("Researcher", "正在搜索ArXiv论文...")
             papers = await self.arxiv_service.search_papers(
                 " ".join(keywords),
                 sort_by="relevance"
             )
 
             if not papers:
+                await self._send_websocket_log("Researcher", "未找到相关论文")
                 return {
                     "error": "未找到相关论文",
                     "arxiv_paper_meta": None,
@@ -42,15 +45,21 @@ class ResearcherAgent(BaseAgent):
             # 3. 选择最相关的论文（取第一个）
             best_paper = papers[0]
             paper_metadata = self.arxiv_service.get_paper_metadata(best_paper)
+            await self._send_websocket_log("Researcher", f"找到论文: {best_paper.title[:50]}...")
 
             # 4. 下载并解析论文内容
+            await self._send_websocket_log("Researcher", "正在下载并解析PDF...")
             paper_content = await self.arxiv_service.download_paper_pdf(best_paper)
 
             if not paper_content:
                 # 如果PDF下载失败，使用摘要作为内容
                 paper_content = f"标题: {best_paper.title}\n摘要: {best_paper.summary}\n分类: {', '.join(best_paper.categories)}"
+                await self._send_websocket_log("Researcher", "PDF下载失败，使用摘要作为内容")
+            else:
+                await self._send_websocket_log("Researcher", "PDF解析完成")
 
             # 5. 添加到RAG数据库
+            await self._send_websocket_log("Researcher", "正在添加到知识库...")
             paper_id = paper_metadata["id"]
             await self.rag_service.add_paper(
                 paper_id=paper_id,
@@ -60,6 +69,7 @@ class ResearcherAgent(BaseAgent):
             )
 
             # 6. 生成研究综述
+            await self._send_websocket_log("Researcher", "正在生成研究综述...")
             summary = await self._generate_research_summary(
                 state["task_input"],
                 best_paper,
@@ -67,6 +77,7 @@ class ResearcherAgent(BaseAgent):
             )
 
             self._log_action("Researcher", f"成功获取论文: {best_paper.title}")
+            await self._send_websocket_log("Researcher", "研究综述生成完成")
 
             return {
                 "query_keywords": keywords,
@@ -78,6 +89,7 @@ class ResearcherAgent(BaseAgent):
 
         except Exception as e:
             logger.error(f"Researcher执行失败: {str(e)}")
+            await self._send_websocket_log("Researcher", f"执行失败: {str(e)}")
             return {
                 "error": f"文献调研失败: {str(e)}",
                 "arxiv_paper_meta": None,

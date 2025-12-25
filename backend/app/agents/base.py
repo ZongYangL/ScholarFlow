@@ -29,6 +29,24 @@ class BaseAgent(ABC):
         """记录智能体行为"""
         logger.info(f"[{agent_name}] {action}")
 
+    async def _send_websocket_log(self, agent: str, action: str):
+        """发送日志消息（使用 SSE）"""
+        try:
+            # 使用新的 send_log_sse 函数
+            from app.main import send_log_sse
+
+            # 获取task_id
+            task_id = getattr(self, '_current_task_id', None)
+            if task_id:
+                await send_log_sse(task_id, agent, action)
+                logger.info(f"SSE 日志已发送: [{agent}] {action}")
+            else:
+                logger.debug(f"无法发送日志：task_id未设置 [{agent}] {action}")
+        except Exception as e:
+            # 日志发送失败不应影响主要功能
+            logger.warning(f"日志发送失败: {e}")
+            # 不中断流程，继续执行
+
     def _format_state_for_prompt(self, state: ScholarState) -> str:
         """格式化状态用于prompt"""
         return f"""
